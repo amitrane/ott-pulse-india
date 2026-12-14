@@ -1,0 +1,114 @@
+name: OTT Pulse CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: pytest -q
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend Docker image
+        run: docker build -t ott-pulse-api:ci ./backend
+
+  flutter-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  deploy-android:
+    needs: [backend-test, docker-build, flutter-test]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          working-directory: mobile/android
+          bundler-cache: true
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Decode Android upload keystore
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        working-directory: mobile/android
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > app/upload-keystore.jks
+          cat <<EOF > key.properties
+          storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
+          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          storeFile=upload-keystore.jks
+          EOF
+      - name: Build Android App Bundle (Pixel / Play Store)
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter build appbundle --release --dart-define=API_BASE_URL=${{ secrets.PROD_API_BASE_URL }}
+      - name: Upload to Google Play Internal Testing
+        working-directory: mobile/android
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_PATH: /tmp/play-key.json
+        run: |
+          echo "${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}" > /tmp/play-key.json
+          bundle exec fastlane deploy_internal
+
+  deploy-ios:
+    needs: [backend-test, docker-build, flutter-test]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          working-directory: mobile/ios
+          bundler-cache: true
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build iOS Release (iPhone / TestFlight)
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign --dart-define=API_BASE_URL=${{ secrets.PROD_API_BASE_URL }}
+      - name: Sign and Upload to Apple TestFlight
+        working-directory: mobile/ios
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_CONTENT: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT }}
+          MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: bundle exec fastlane deploy_testflight
